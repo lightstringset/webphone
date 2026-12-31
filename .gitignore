@@ -1,4 +1,4 @@
 *.pem
 *.pfx
-.env
+*.env
 node-modules/
