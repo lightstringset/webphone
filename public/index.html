@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Plain WebRTC Call Prototype</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    body {
+      max-width: 560px;
+      margin: 3rem auto;
+      padding: 0 1rem;
+      background: #0f1419;
+      color: #e6edf3;
+    }
+    .row { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
+    input, button {
+      font: inherit;
+      padding: 0.65rem 0.9rem;
+      border-radius: 6px;
+      border: 1px solid #30363d;
+      background: #161b22;
+      color: #e6edf3;
+    }
+    input { flex: 1; }
+    button { cursor: pointer; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #log {
+      background: #0b0f13;
+      border: 1px solid #21262d;
+      border-radius: 6px;
+      padding: 0.75rem;
+      min-height: 160px;
+      font-size: 0.85rem;
+      white-space: pre-wrap;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <h1>WebRTC Audio Call</h1>
+
+  <div class="row">
+    <input id="roomInput" value="room-1" placeholder="Room ID" />
+    <button id="joinBtn">Join &amp; Enable Mic</button>
+    <button id="hangupBtn" disabled>Hang Up</button>
+  </div>
+
+  <audio id="remoteAudio" autoplay playsinline></audio>
+  <div id="log">Ready.</div>
+
+  <script>
+    const roomInput = document.getElementById("roomInput");
+    const joinBtn = document.getElementById("joinBtn");
+    const hangupBtn = document.getElementById("hangupBtn");
+    const remoteAudio = document.getElementById("remoteAudio");
+    const logEl = document.getElementById("log");
+
+    const rtcConfig = {
+      iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+    };
+
+    let ws = null;
+    let pc = null;
+    let localStream = null;
+    let isInitiator = false;
+
+    function log(msg) {
+      const ts = new Date().toISOString().slice(11, 19);
+      logEl.textContent += `\n[${ts}] ${msg}`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function createPeerConnection() {
+      if (pc) return pc;
+
+      pc = new RTCPeerConnection(rtcConfig);
+
+      if (localStream) {
+        for (const track of localStream.getTracks()) {
+          pc.addTrack(track, localStream);
+        }
+      }
+
+      pc.ontrack = (event) => {
+        log("Remote audio track received.");
+        remoteAudio.srcObject = event.streams[0];
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "candidate", candidate: event.candidate }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        log(`Connection state: ${pc.connectionState}`);
+      };
+
+      return pc;
+    }
+
+    async function startOffer() {
+      const peer = createPeerConnection();
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+      ws.send(JSON.stringify({ type: "offer", offer }));
+      log("Sent SDP offer.");
+    }
+
+    function cleanup(notifyPeer = false) {
+      if (notifyPeer && ws?.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "hangup" }));
+      }
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      if (localStream) {
+        for (const t of localStream.getTracks()) t.stop();
+        localStream = null;
+      }
+      remoteAudio.srcObject = null;
+      if (ws) {
+        ws.close();
+        ws = null;
+      }
+      joinBtn.disabled = false;
+      hangupBtn.disabled = true;
+    }
+
+    joinBtn.addEventListener("click", async () => {
+      joinBtn.disabled = true;
+      hangupBtn.disabled = false;
+
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          video: false
+        });
+        log("Microphone captured.");
+      } catch (err) {
+        log(`Mic error: ${err.message}`);
+        cleanup(false);
+        return;
+      }
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}`);
+
+      ws.onopen = () => {
+        log("Signaling socket connected.");
+        ws.send(JSON.stringify({ type: "join", room: roomInput.value }));
+      };
+
+      ws.onmessage = async (event) => {
+        const msg = JSON.parse(event.data);
+
+        if (msg.type === "room-full") {
+          log("Room already has 2 peers.");
+          cleanup(false);
+          return;
+        }
+
+        if (msg.type === "joined") {
+          isInitiator = msg.initiator;
+          log(`Joined room (initiator=${isInitiator}). Waiting for peer...`);
+          createPeerConnection();
+          return;
+        }
+
+        if (msg.type === "peer-joined") {
+          log("Peer joined. Starting call...");
+          await startOffer();
+          return;
+        }
+
+        if (msg.type === "offer") {
+          log("Received SDP offer.");
+          const peer = createPeerConnection();
+          await peer.setRemoteDescription(new RTCSessionDescription(msg.offer));
+          const answer = await peer.createAnswer();
+          await peer.setLocalDescription(answer);
+          ws.send(JSON.stringify({ type: "answer", answer }));
+          log("Sent SDP answer.");
+          return;
+        }
+
+        if (msg.type === "answer") {
+          log("Received SDP answer.");
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+          return;
+        }
+
+        if (msg.type === "candidate") {
+          if (pc && msg.candidate) {
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+            } catch (err) {
+              log(`ICE error: ${err.message}`);
+            }
+          }
+          return;
+        }
+
+        if (msg.type === "hangup" || msg.type === "peer-left") {
+          log("Peer disconnected.");
+          cleanup(false);
+        }
+      };
+
+      ws.onclose = () => log("Signaling socket closed.");
+    });
+
+    hangupBtn.addEventListener("click", () => {
+      log("Hanging up.");
+      cleanup(true);
+    });
+  </script>
+</body>
+</html>
